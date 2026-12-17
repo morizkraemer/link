@@ -25,7 +25,27 @@ Needs Rust (`curl https://sh.rustup.rs -sSf | sh`) and CMake for building Ableto
 Or double-click `linkscope.command` in Finder. The dashboard is at http://localhost:8080.
 
 Options: `--port 8080` (web UI port), `--player 7` (the virtual player number linkscope announces
-itself as; pick a number no real device uses), `--no-link` (don't join Ableton Link).
+itself as; pick a number no real device uses), `--no-link` (don't join Ableton Link), `--no-announce` (don't advertise on the network).
+
+## Finding linkscope on the network
+
+linkscope advertises itself over Bonjour (mDNS / DNS-SD) as `_linkscope._tcp`, so other apps
+(Pult, a lighting console) can connect without anyone typing an IP. The instance is named
+after the computer, the port is the web UI port, and the TXT record has `v=1`,
+`events=/events`, `assets=/asset/` and `link=on|off`. It announces on every IPv4 interface,
+follows address changes, and says goodbye when linkscope quits. If mDNS can't start (for
+example port 5353 is blocked), linkscope logs a warning and keeps running.
+
+Check that it's visible:
+
+```sh
+dns-sd -B _linkscope._tcp            # macOS: list instances
+dns-sd -L "<host name>" _linkscope._tcp   # macOS: port and TXT record
+avahi-browse -r _linkscope._tcp      # Linux
+```
+
+`GET /info` returns what a client found, for example
+`{"app":"linkscope","version":"0.1.0","port":8080,"link":true,"host":"Moriz-MacBook"}`.
 
 ## Notes
 

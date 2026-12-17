@@ -1,7 +1,8 @@
 //! linkscope: watch Pro DJ Link devices on the local network in a browser.
-//! Usage: linkscope [--port 8080] [--player 7] [--no-link]
+//! Usage: linkscope [--port 8080] [--player 7] [--no-link] [--no-announce]
 
 mod dbserver;
+mod discovery;
 mod link;
 mod metadata;
 mod model;
@@ -26,7 +27,8 @@ fn main() {
     let player: u8 = arg("--player").and_then(|v| v.parse().ok()).unwrap_or(7);
 
     let shared = Arc::new(Shared::new(Snapshot { virtual_player: player, ..Default::default() }));
-    let link = (!std::env::args().any(|a| a == "--no-link")).then(|| Arc::new(link::LinkBridge::new()));
+    let link_on = !std::env::args().any(|a| a == "--no-link");
+    let link = link_on.then(|| Arc::new(link::LinkBridge::new()));
     if let Some(l) = link.clone() {
         let shared = shared.clone();
         thread::spawn(move || loop {
@@ -49,13 +51,38 @@ fn main() {
     println!("linkscope running at http://localhost:{port}");
     println!("Waiting for Pro DJ Link devices on the network...");
 
+    // Bonjour: let other apps find us as _linkscope._tcp.
+    let announcer = if std::env::args().any(|a| a == "--no-announce") {
+        None
+    } else {
+        match discovery::Announcer::start(port, link_on) {
+            Ok(a) => { println!("Announcing on the network as {}", a.fullname()); Some(Arc::new(a)) }
+            Err(e) => { eprintln!("Warning: could not start Bonjour/mDNS announcement ({e}). Running without it."); None }
+        }
+    };
+    // On Ctrl-C or kill: say goodbye on mDNS, then quit.
+    let on_exit = announcer.clone();
+    let _ = ctrlc::set_handler(move || {
+        if let Some(a) = &on_exit { a.stop(); }
+        std::process::exit(0);
+    });
+
+    let info = Arc::new(serde_json::json!({
+        "app": "linkscope",
+        "version": env!("CARGO_PKG_VERSION"),
+        "port": port,
+        "link": link_on,
+        "host": discovery::host_name(),
+    }).to_string());
+
     for stream in listener.incoming().flatten() {
         let shared = shared.clone();
-        thread::spawn(move || { let _ = handle(stream, shared); });
+        let info = info.clone();
+        thread::spawn(move || { let _ = handle(stream, shared, &info); });
     }
 }
 
-fn handle(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
+fn handle(mut stream: TcpStream, shared: Arc<Shared>, info: &str) -> std::io::Result<()> {
     let mut line = String::new();
     BufReader::new(stream.try_clone()?).read_line(&mut line)?;
     let path = line.split_whitespace().nth(1).unwrap_or("/");
@@ -91,6 +118,11 @@ fn handle(mut stream: TcpStream, shared: Arc<Shared>) -> std::io::Result<()> {
                 }
                 None => stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
             }
+        }
+        "/info" => {
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", info.len());
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(info.as_bytes())
         }
         "/" | "/index.html" => {
             let head = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", PAGE.len());
