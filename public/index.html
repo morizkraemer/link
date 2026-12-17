@@ -1,0 +1,439 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>linkscope</title>
+<style>
+  :root {
+    --bg: #0e0f12; --panel: #17191e; --wave-bg: #0b0c0f; --line: #262932; --text: #e7e9ee; --dim: #9aa0ad;
+    --play: #3ddc84; --cue: #f5b83d; --air: #e5484d; --master: #3b82f6; --sync: #c4a7ff;
+    --mono: ui-monospace, "SF Mono", Menlo, monospace;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 -apple-system, system-ui, sans-serif; }
+  header { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; padding: 14px 24px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: .06em; font-weight: 800; }
+  .meta { color: var(--dim); font-size: 12px; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); display: inline-block; margin-right: 6px; }
+  .dot.live { background: var(--play); }
+  .right { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .chip { font-size: 11px; font-weight: 700; padding: 3px 7px; border-radius: 4px; border: 1px solid #33363f; color: var(--dim); text-transform: uppercase; letter-spacing: .05em; }
+  .chip.on { background: var(--air); border-color: var(--air); color: #fff; }
+  .chip.play { background: var(--play); border-color: var(--play); color: #000; }
+  .chip.cue { background: var(--cue); border-color: var(--cue); color: #000; }
+  .chip.master { background: var(--master); border-color: var(--master); color: #fff; }
+  .chip.sync { color: var(--sync); border-color: #9b7bff; }
+  .master-bpm { font-family: var(--mono); font-size: 13px; color: var(--dim); }
+  .master-bpm b { color: var(--text); }
+  main { padding: 16px 24px 24px; display: flex; flex-direction: column; gap: 12px; }
+  .lane { display: flex; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+  .lane.onair { border-color: var(--air); }
+  .info { flex: 0 0 248px; padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; border-right: 1px solid var(--line); min-width: 0; }
+  .top { display: flex; align-items: baseline; gap: 10px; }
+  .num { font-size: 34px; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+  .bpm { margin-left: auto; text-align: right; font-family: var(--mono); }
+  .bpm .v { font-size: 22px; font-weight: 700; }
+  .bpm .p { font-size: 11px; color: var(--dim); }
+  .tags { display: flex; gap: 6px; flex-wrap: wrap; min-height: 22px; }
+  .title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .sub { color: var(--dim); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .times { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 12px; color: var(--dim); }
+  .waves { flex: 999 1 560px; min-width: 0; display: flex; flex-direction: column; }
+  canvas { display: block; width: 100%; }
+  canvas.detail { flex: 1 1 0; min-height: 128px; background: var(--wave-bg); }
+  canvas.overview { height: 30px; background: #121317; border-top: 1px solid var(--line); }
+  .mixer { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+  .mixer .chs { display: flex; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+  .mixer .chs .chip { padding: 6px 10px; }
+  .others { color: var(--dim); font-size: 12px; }
+  .empty { text-align: center; color: var(--dim); padding: 80px 20px; }
+  .empty h2 { color: var(--text); font-size: 18px; margin: 0 0 8px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>LINKSCOPE</h1>
+  <span class="meta"><span id="dot" class="dot"></span><span id="status">connecting…</span></span>
+  <div class="right">
+    <span id="mixer"></span>
+    <span id="link" class="meta"></span>
+    <span class="master-bpm" id="masterBpm"></span>
+    <span class="meta" id="iface"></span>
+  </div>
+</header>
+<div id="debug" style="font: 12px ui-monospace, Menlo, monospace; color: #f5b83d; padding: 6px 24px; display: none"></div>
+<main><div id="mixers"></div><div id="lanes" style="display:flex;flex-direction:column;gap:12px"></div><div id="others" class="others"></div></main>
+<script>
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmt = (v, d = 2) => (v == null || Number.isNaN(v) ? '–' : v.toFixed(d));
+const sign = (v) => (v == null ? '' : (v >= 0 ? '+' : '') + v.toFixed(2) + '%');
+const mmss = (ms) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`; };
+const FRAMES_PER_MS = 0.15; // detail waveform: 150 entries per second
+const BEATS_VISIBLE = 16;
+const HOT_DEFAULT = '#3ddc84', MEMORY = '#e5484d';
+
+const lanes = new Map(); // player number -> lane state
+// Diagnostics, shown with ?debug in the address.
+const stats = { frames: [], err: [], snaps: 0, updates: 0, rebuilds: 0 };
+const DEBUG = location.search.includes('debug');
+const assets = new Map(); // track key -> { preview, detail, beats, barNo, cues }
+
+function loadAssets(key) {
+  if (assets.has(key)) return;
+  const a = { preview: null, detail: null, beats: [], barNo: [], cues: [] };
+  assets.set(key, a);
+  const get = (path) => fetch('/asset/' + path + '/' + encodeURIComponent(key)).then((r) => (r.ok ? r : null));
+  get('preview').then((r) => r && r.json()).then((j) => { if (j) a.preview = j; });
+  get('detail').then((r) => r && r.arrayBuffer()).then((b) => { if (b) a.detail = new Uint8Array(b); });
+  get('track').then((r) => r && r.json()).then((j) => {
+    if (!j) return;
+    a.beats = j.beats.map(([inBar, ms]) => ({ inBar, ms }));
+    let bar = 0;
+    a.barNo = a.beats.map((b) => (b.inBar === 1 ? ++bar : bar));
+    a.cues = j.cues;
+  });
+}
+
+function laneFor(n) {
+  let l = lanes.get(n);
+  if (l) return l;
+  const el = document.createElement('section');
+  el.className = 'lane';
+  el.innerHTML = '<div class="info"></div><div class="waves"><canvas class="detail"></canvas><canvas class="overview"></canvas></div>';
+  l = { n, el, info: el.querySelector('.info'), detail: el.querySelector('.detail'), overview: el.querySelector('.overview'),
+        anchor: null, lastPos: null, lastBeat: null, d: null };
+  lanes.set(n, l);
+  return l;
+}
+
+// Playhead in ms, advanced smoothly between network updates.
+// While drawing, use the frame's own timestamp (frameTime) so every frame advances by an even
+// step, regardless of when in the frame the code happens to run.
+let frameTime = null;
+function positionNow(l) {
+  const a = l.anchor;
+  if (!a) return null;
+  return a.ms + Math.max(0, (frameTime ?? performance.now()) - a.at) * a.rate;
+}
+
+// New position reports nudge the running playhead instead of snapping to it, so network
+// jitter doesn't make the waveform jump. Large differences (seek, cue, loop) still snap.
+function steer(l, reported, rate, exact) {
+  const now = performance.now();
+  const cur = positionNow(l);
+  const a = l.anchor;
+  const err = cur == null ? Infinity : reported - cur;
+  if (Number.isFinite(err)) stats.err.push(Math.abs(err));
+  if (!a || Math.abs(err) > 250 || rate === 0 || a.base === 0) {
+    l.anchor = { ms: reported, at: now, rate, base: rate, exact };
+    if (a && rate !== 0) stats.snaps++;
+    return;
+  }
+  // Correct drift by playing up to 3% faster or slower for a moment, never by jumping.
+  // Ignore the few milliseconds of network jitter so steady playback runs at exactly the player's speed.
+  const e = Math.abs(err) < 12 ? 0 : err - Math.sign(err) * 12;
+  const corr = Math.max(-0.03, Math.min(0.03, e / 800));
+  l.anchor = { ms: cur, at: now, rate: rate * (1 + corr), base: rate, exact };
+}
+
+function updateAnchor(l, d) {
+  const t = d.track;
+  const rate = d.playing && d.trackBpm && d.bpm ? d.bpm / d.trackBpm : 0;
+  if (!t) { l.anchor = null; l.lastPos = l.lastBeat = null; return; }
+  if (d.positionMs != null) {
+    // CDJ-3000: exact position packets.
+    if (d.positionMs !== l.lastPos) steer(l, d.positionMs, rate, true);
+    else if (l.anchor && l.anchor.base !== rate) steer(l, positionNow(l), rate, true);
+    l.lastPos = d.positionMs;
+    return;
+  }
+  // Older players: aim for the beat grid time of each new beat, glide in between.
+  const a = assets.get(t.key);
+  if (d.beat && d.beat !== l.lastBeat) {
+    const grid = a && a.beats[d.beat - 1];
+    const ms = grid ? grid.ms : d.trackBpm ? (d.beat - 1) * 60000 / d.trackBpm : null;
+    if (ms != null) steer(l, ms, rate, false); else l.anchor = null;
+    l.lastBeat = d.beat;
+  } else if (l.anchor && l.anchor.base !== rate) {
+    steer(l, positionNow(l), rate, false);
+  }
+}
+
+function chip(label, cls) { return `<span class="chip ${cls}">${esc(label)}</span>`; }
+
+function renderInfo(l) {
+  const d = l.d, t = d.track;
+  const tags = [];
+  if (d.playing) tags.push(chip('Play', 'play'));
+  else if (d.playState) tags.push(chip(d.playState, d.playState === 'cued' ? 'cue' : ''));
+  if (d.onAir) tags.push(chip('On air', 'on'));
+  if (d.master) tags.push(chip('Master', 'master'));
+  if (d.sync) tags.push(chip('Sync', 'sync'));
+  const pos = positionNow(l);
+  const dur = t && t.duration ? t.duration * 1000 : null;
+  const approx = l.anchor && !l.anchor.exact ? '≈' : '';
+  const html = `
+    <div class="top"><span class="num">${d.number}</span>
+      <div style="min-width:0"><div style="font-weight:600">${esc(d.name)}</div><div class="sub">${esc(d.ip || '')}</div></div>
+      <div class="bpm"><div class="v">${fmt(d.bpm)}</div><div class="p">${sign(d.pitch)}</div></div></div>
+    <div class="tags">${tags.join('')}</div>
+    <div style="min-width:0">${t
+      ? `<div class="title">${esc(t.title || 'Track #' + t.id)}</div><div class="sub">${esc(t.artist || `${t.kind} · player ${t.fromPlayer} ${t.slot}`)}</div>`
+      : '<div class="title">No track</div><div class="sub">Load a track from USB or SD</div>'}</div>
+    <div class="times"><span>${pos != null ? approx + mmss(pos) : '–'}</span><span>${pos != null && dur ? '-' + mmss(dur - pos) : dur ? mmss(dur) : '–'}</span></div>`;
+  if (html !== l.html) { l.info.innerHTML = html; l.html = html; }
+  l.el.classList.toggle('onair', !!d.onAir);
+}
+
+function sizeCanvas(c) {
+  const dpr = window.devicePixelRatio || 1;
+  const W = Math.round(c.clientWidth * dpr), H = Math.round(c.clientHeight * dpr);
+  if (c.width !== W || c.height !== H) { c.width = W; c.height = H; }
+  return { W, H, dpr, g: c.getContext('2d') };
+}
+
+const TILE_W = 1024; // device pixels per pre-rendered waveform tile
+
+// Draws one tile of the scrolling waveform once; frames then only copy tiles.
+function detailTile(a, idx, msPerPx, H) {
+  const c = a.tileCache;
+  if (!c || c.msPerPx !== msPerPx || c.H !== H) { a.tileCache = { msPerPx, H, tiles: new Map() }; stats.rebuilds++; }
+  const tiles = a.tileCache.tiles;
+  if (tiles.has(idx)) return tiles.get(idx);
+  const det = a.detail, frames = det.length / 4;
+  const cv = document.createElement('canvas');
+  cv.width = TILE_W; cv.height = H;
+  const g = cv.getContext('2d');
+  let drawn = false;
+  for (let x = 0; x < TILE_W; x++) {
+    const t0 = (idx * TILE_W + x) * msPerPx;
+    let f0 = Math.floor(t0 * FRAMES_PER_MS), f1 = Math.max(f0 + 1, Math.floor((t0 + msPerPx) * FRAMES_PER_MS));
+    if (f1 <= 0 || f0 >= frames) continue;
+    f0 = Math.max(0, f0); f1 = Math.min(frames, f1);
+    let best = f0;
+    for (let f = f0 + 1; f < f1; f++) if (det[f * 4] > det[best * 4]) best = f;
+    const o = best * 4, h = det[o] / 255 * (H - 8);
+    if (h < 1) continue;
+    g.fillStyle = `rgb(${det[o + 1]},${det[o + 2]},${det[o + 3]})`;
+    g.fillRect(x, Math.round((H - h) / 2), 1, Math.round(h));
+    drawn = true;
+  }
+  const tile = drawn ? cv : null;
+  tiles.set(idx, tile);
+  return tile;
+}
+
+function drawDetail(l, a, pos) {
+  const { W, H, dpr, g } = sizeCanvas(l.detail);
+  g.clearRect(0, 0, W, H);
+  const d = l.d;
+  if (!d.track) {
+    g.fillStyle = '#9aa0ad';
+    g.font = `${12 * dpr}px system-ui, sans-serif`;
+    g.textAlign = 'center';
+    g.fillText('No track loaded', W / 2, H / 2 + 4 * dpr);
+    g.textAlign = 'start';
+    return;
+  }
+  if (pos == null) pos = 0;
+  // Zoom is fixed per track (from its first known tempo), so cached tiles stay valid when
+  // the reported BPM wobbles or the track has tempo changes.
+  if (a && !a.zoomBpm && d.trackBpm) a.zoomBpm = d.trackBpm;
+  const beatMs = 60000 / ((a && a.zoomBpm) || d.trackBpm || 120);
+  const win = BEATS_VISIBLE * beatMs;
+  const msPerPx = win / W;
+  const start = pos - (W / 2) * msPerPx;
+  const xOf = (ms) => (ms - start) / msPerPx;
+  const cues = (a && a.cues) || [];
+
+  // Loops
+  for (const c of cues) {
+    if (c.end_ms == null) continue;
+    const x0 = xOf(c.start_ms), x1 = xOf(c.end_ms);
+    if (x1 < 0 || x0 > W) continue;
+    g.fillStyle = 'rgba(61,220,132,0.12)';
+    g.fillRect(x0, 0, x1 - x0, H);
+  }
+  // Waveform from cached tiles, then dim the part already played.
+  if (a && a.detail) {
+    const startPx = start / msPerPx;
+    const first = Math.floor(startPx / TILE_W), last = Math.floor((startPx + W) / TILE_W);
+    for (let i = Math.max(0, first); i <= last; i++) {
+      const tile = detailTile(a, i, msPerPx, H);
+      if (tile) g.drawImage(tile, i * TILE_W - startPx, 0);
+    }
+    // Prepare the next tile ahead of time so it never has to be drawn mid-scroll.
+    detailTile(a, last + 1, msPerPx, H);
+    g.fillStyle = 'rgba(11,12,15,0.45)';
+    g.fillRect(0, 0, W / 2, H);
+  } else {
+    g.fillStyle = '#9aa0ad';
+    g.font = `${12 * dpr}px system-ui, sans-serif`;
+    g.textAlign = 'center';
+    g.fillText(d.track.loaded ? 'No detailed waveform for this track' : 'Loading waveform…', W / 2, H / 2 + 4 * dpr);
+    g.textAlign = 'start';
+  }
+  // Beat grid with bar numbers
+  if (a && a.beats.length) {
+    g.font = `${10 * dpr}px ui-monospace, Menlo, monospace`;
+    for (let i = 0; i < a.beats.length; i++) {
+      const b = a.beats[i];
+      if (b.ms < start - beatMs) continue;
+      if (b.ms > start + W * msPerPx) break;
+      const x = xOf(b.ms);
+      const bar = b.inBar === 1;
+      g.fillStyle = bar ? 'rgba(255,255,255,0.28)' : 'rgba(255,255,255,0.09)';
+      g.fillRect(x, 0, bar ? 2 * dpr : dpr, H);
+      if (bar) { g.fillStyle = '#9aa0ad'; g.fillText(String(a.barNo[i]), x + 4 * dpr, 12 * dpr); }
+    }
+  }
+  // Cue markers: hot cues with their letter and colour, memory points in red.
+  g.font = `bold ${10 * dpr}px system-ui, sans-serif`;
+  for (const c of cues) {
+    const x = xOf(c.start_ms);
+    if (x < -20 || x > W + 20) continue;
+    g.fillStyle = c.hot ? (c.color || HOT_DEFAULT) : MEMORY;
+    g.fillRect(x - dpr, 0, 2 * dpr, H);
+    const label = c.hot ? String.fromCharCode(64 + c.hot) : 'M';
+    const tw = g.measureText(label).width + 8 * dpr, th = 14 * dpr;
+    g.fillRect(x - tw / 2, H - th - 3 * dpr, tw, th);
+    g.fillStyle = '#0e0f12';
+    g.fillText(label, x - tw / 2 + 4 * dpr, H - 6 * dpr);
+  }
+  // Playhead
+  g.fillStyle = '#fff';
+  g.fillRect(Math.round(W / 2 - dpr), 0, 2.5 * dpr, H);
+}
+
+function overviewImage(a, W, H) {
+  if (a.ovCache && a.ovCache.W === W && a.ovCache.H === H) return a.ovCache.cv;
+  const p = a.preview, n = p.heights.length;
+  const cv = document.createElement('canvas');
+  cv.width = W; cv.height = H;
+  const g = cv.getContext('2d');
+  for (let x = 0; x < W; x++) {
+    const i = Math.min(n - 1, Math.floor(x / W * n));
+    const h = p.heights[i] / 255 * (H - 4);
+    g.fillStyle = p.colors[i];
+    g.fillRect(x, H - h, 1, h);
+  }
+  a.ovCache = { W, H, cv };
+  return cv;
+}
+
+function drawOverview(l, a, pos) {
+  const { W, H, dpr, g } = sizeCanvas(l.overview);
+  g.clearRect(0, 0, W, H);
+  const d = l.d, t = d.track;
+  if (!t || !a || !a.preview) return;
+  const dur = t.duration ? t.duration * 1000 : null;
+  const frac = pos != null && dur ? pos / dur : null;
+  g.drawImage(overviewImage(a, W, H), 0, 0);
+  if (frac != null) {
+    g.fillStyle = 'rgba(18,19,23,0.6)';
+    g.fillRect(0, 0, frac * W, H);
+  }
+  if (dur) {
+    for (const c of a.cues || []) {
+      g.fillStyle = c.hot ? (c.color || HOT_DEFAULT) : MEMORY;
+      g.fillRect(Math.round(c.start_ms / dur * W), 0, dpr, 5 * dpr);
+    }
+  }
+  if (frac != null) {
+    const zb = a.zoomBpm || d.trackBpm;
+    const winFrac = zb && dur ? BEATS_VISIBLE * 60000 / zb / dur : 0;
+    g.strokeStyle = 'rgba(255,255,255,0.5)';
+    g.lineWidth = 1.5 * dpr;
+    g.strokeRect((frac - winFrac / 2) * W, dpr, winFrac * W, H - 2 * dpr);
+    g.fillStyle = '#fff';
+    g.fillRect(frac * W - dpr, 0, 2 * dpr, H);
+  }
+}
+
+let lastInfo = 0, lastFrame = 0, lastStats = 0;
+function frame(now) {
+  if (lastFrame) stats.frames.push(now - lastFrame);
+  lastFrame = now;
+  if (DEBUG && now - lastStats > 1000) {
+    lastStats = now;
+    const f = stats.frames, e = stats.err;
+    const avg = f.reduce((x, y) => x + y, 0) / (f.length || 1);
+    const slow = f.filter((x) => x > avg * 1.6).length;
+    $('debug').textContent = `${Math.round(1000 / avg)} fps · ${slow} dropped/s · draw ${(stats.drawMs || 0).toFixed(1)} ms · `
+      + `${stats.updates} updates/s · drift ${e.length ? (e.reduce((x, y) => x + y, 0) / e.length).toFixed(1) : '–'} ms avg, ${e.length ? Math.max(...e).toFixed(0) : '–'} max · ${stats.snaps} snaps · ${stats.rebuilds} redraws`;
+    stats.frames = []; stats.err = []; stats.snaps = 0; stats.updates = 0; stats.rebuilds = 0;
+  }
+  const refreshInfo = now - lastInfo > 250;
+  if (refreshInfo) lastInfo = now;
+  const drawStart = performance.now();
+  frameTime = now;
+  for (const l of lanes.values()) {
+    if (!l.d) continue;
+    const a = l.d.track ? assets.get(l.d.track.key) : null;
+    const pos = positionNow(l);
+    drawDetail(l, a, pos);
+    drawOverview(l, a, pos);
+    if (refreshInfo) renderInfo(l);
+  }
+  frameTime = null;
+  stats.drawMs = Math.max(DEBUG && now - lastStats < 30 ? 0 : (stats.drawMs || 0) * 0.98, performance.now() - drawStart);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+function render(s) {
+  const list = s.devices || [];
+  $('status').textContent = `${list.length} device${list.length === 1 ? '' : 's'}`;
+  $('iface').textContent = s.iface ? `${s.iface.name} ${s.iface.address} · listening as player ${s.virtualPlayer}` : 'listening for devices';
+  $('mixer').innerHTML = '';
+  $('mixers').innerHTML = list.filter((d) => d.type === 'mixer').map((m) => `<div class="mixer">
+      <span class="num">M</span>
+      <div><div style="font-weight:600">${esc(m.name)}</div><div class="sub">${esc(m.ip || '')} · device ${m.number}</div></div>
+      <div class="bpm" style="margin-left:0"><div class="v">${fmt(m.bpm)}</div><div class="p">BPM</div></div>
+      ${m.master ? chip('Master', 'master') : ''}
+      <div class="chs">${s.mixerOnAir
+        ? s.mixerOnAir.map((on, i) => chip('CH ' + (i + 1), on ? 'on' : '')).join('')
+        : '<span class="meta">On-air channels appear once players are connected</span>'}</div>
+    </div>`).join('');
+  const others = list.filter((d) => d.type !== 'mixer' && d.type !== 'player');
+  $('others').textContent = others.length ? 'Also on the network: ' + others.map((d) => `${d.name} (${d.type}, ${d.ip || 'no IP'})`).join(', ') : '';
+  const L = s.link;
+  $('link').innerHTML = L
+    ? `<span class="chip ${L.peers ? 'play' : ''}" title="Ableton Link">Link</span> ${L.peers} peer${L.peers === 1 ? '' : 's'} · ${L.tempo.toFixed(2)} BPM`
+      + (L.source != null ? ` · from ${esc((list.find((d) => d.number === L.source) || {}).name || 'device ' + L.source)} ${L.source}` : ' · waiting for a tempo master')
+    : '';
+  const master = list.find((d) => d.master && d.bpm);
+  $('masterBpm').innerHTML = master ? `Master <b>${fmt(master.bpm)}</b> BPM` : '';
+
+  const players = list.filter((d) => d.type === 'player');
+  const main = $('lanes');
+  if (!players.length) {
+    lanes.clear();
+    main.innerHTML = list.length ? '' : `<div class="empty"><h2>No devices yet</h2>
+      Connect this computer to the same network switch as the players and mixer.<br>
+      Devices appear here within a few seconds of being seen.</div>`;
+    return;
+  }
+  const seen = new Set();
+  for (const d of players) {
+    const l = laneFor(d.number);
+    seen.add(d.number);
+    if (d.track && d.track.loaded) loadAssets(d.track.key);
+    updateAnchor(l, d);
+    l.d = d;
+  }
+  for (const [n] of lanes) if (!seen.has(n)) lanes.delete(n);
+  const order = [...lanes.values()].sort((a, b) => a.n - b.n).map((l) => l.el);
+  if (order.length !== main.children.length || order.some((el, i) => main.children[i] !== el)) main.replaceChildren(...order);
+}
+
+if (DEBUG) $('debug').style.display = 'block';
+const es = new EventSource('/events');
+es.onopen = () => $('dot').classList.add('live');
+es.onerror = () => { $('dot').classList.remove('live'); $('status').textContent = 'disconnected, retrying…'; };
+es.onmessage = (e) => { stats.updates++; render(JSON.parse(e.data)); };
+</script>
+</body>
+</html>
